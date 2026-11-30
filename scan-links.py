@@ -473,7 +473,7 @@ def test_url(url, timeout):
     def _fetch(u, headers=browser_headers):
         try:
             resp = requests.head(u, timeout=timeout, allow_redirects=True, headers=headers)
-            if resp.status_code in (403, 405, 503):
+            if resp.status_code in (403, 404, 405, 503):
                 # Fast CF detection from HEAD headers (no body on HEAD).
                 if _is_cf_challenge(resp):
                     return None, None, "Cloudflare challenge"
@@ -580,7 +580,7 @@ def test_embed_url(url, timeout):
                 get_resp.close()
             except Exception:
                 pass
-        elif resp.status_code in (403, 405, 503):
+        elif resp.status_code in (403, 404, 405, 503):
             # Fallback to GET for servers that reject/misbehave on HEAD
             resp = requests.get(
                 url, timeout=timeout, allow_redirects=True, headers=headers, stream=True
