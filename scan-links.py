@@ -464,9 +464,13 @@ def _classify_error(exc: RequestException) -> str:
 
 def test_url(url, timeout):
     """Returns (status_code_or_None, error_string_or_None, note_or_None)."""
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; link-checker/1.0)"}
+    browser_headers = {"User-Agent": "Mozilla/5.0 (compatible; link-checker/1.0)"}
+    # Some CDNs/origins block requests whose UA claims to be a browser (at least
+    # from datacenter IPs) but accept plain bot UAs. Seen as 520 via Cloudflare
+    # and 502 via SiteGround's CDN.
+    plain_headers = {"User-Agent": "link-checker/1.0"}
 
-    def _fetch(u):
+    def _fetch(u, headers=browser_headers):
         try:
             resp = requests.head(u, timeout=timeout, allow_redirects=True, headers=headers)
             if resp.status_code in (403, 405, 503):
@@ -494,6 +498,11 @@ def test_url(url, timeout):
             return None, _classify_error(e), None
 
     code, error, note = _fetch(url)
+
+    if code in (502, 520):
+        retry = _fetch(url, plain_headers)
+        if retry[0] is not None and retry[0] != code:
+            code, error, note = retry
 
     if code == 403 and note is None and url.startswith("http:"):
         https_code, https_error, https_note = _fetch("https:" + url[5:])
