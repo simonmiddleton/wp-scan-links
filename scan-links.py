@@ -155,12 +155,29 @@ BROWSER_ONLY_DOMAINS = {
     # them. No rate limiting is done but we don't want to stress the
     # site and the links are persistent and reliable
     "millroadcemetery.org.uk",
-    # historicengland uses cloudflare protectoin so can't be checked
-    # by the script
-    "historicengland.org.uk",
-    # archive.org refuses connections agter a few fetches and links
+    # archive.org refuses connections after a few fetches and links
     # there are stable so don't need testing
     "web.archive.org",
+    # Azure WAF protection
+    "cwgc.org",
+    "britainfromabove.org.uk",
+    # return 405 errors
+    "eafa.org.uk",
+    "maps.nls.uk",
+    "ukcop26.org",
+    "cambridgeshire.spydus.co.uk",
+    # return 410 errors
+    "instagram.com",
+    # return 503 errors
+    "chsgroup.org.uk",
+    # sites known to use Cloudflare protection so can't be checked
+    # by the script
+    "ccan.co.uk",
+    "historicengland.org.uk",
+    "orwellparishcouncil.co.uk",
+    # other sites that won't work from curl
+    "player.vimeo.com",
+    "eprints.soton.ac.uk",
 }
 
 
