@@ -167,6 +167,11 @@ BROWSER_ONLY_DOMAINS = {
     # Azure WAF protection
     "cwgc.org",
     "britainfromabove.org.uk",
+    "oxfordmail.ac.uk",
+    "cambstimes.co.uk",
+    # return 403 errors
+    "architectsjournal.co.uk",
+    "astrobin.com",
     # return 405 errors
     "eafa.org.uk",
     "maps.nls.uk",
@@ -181,9 +186,11 @@ BROWSER_ONLY_DOMAINS = {
     "ccan.co.uk",
     "historicengland.org.uk",
     "orwellparishcouncil.co.uk",
+    "meldrethhistory.org.uk",
     # other sites that won't work from curl
     "player.vimeo.com",
     "eprints.soton.ac.uk",
+    "livesonline.rcseng.ac.uk",
 }
 
 
