@@ -5,6 +5,7 @@
 #     "pymysql>=1.1.0",
 #     "requests>=2.31.0",
 #     "rich>=13.0.0",
+#     "cryptography>=42.0.0",
 # ]
 # ///
 """
@@ -47,15 +48,20 @@ suppressed so the output is just the summary and a link to the HTML report.
 """
 
 import argparse
+import atexit
+import functools
 import html as html_lib
 from http import HTTPStatus
 import re
 import os
 import signal
+import socket
 import sqlite3
 import sys
+import tempfile
+import warnings
 from collections import defaultdict, deque
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -462,6 +468,211 @@ def _classify_error(exc: RequestException) -> str:
     return str(exc)[:120]
 
 
+# --- AIA chasing for servers with incomplete certificate chains -------------
+#
+# Some servers send only their leaf certificate and omit the intermediate.
+# Browsers cope by downloading the missing issuer from the URL in the leaf's
+# Authority Information Access (AIA) extension; OpenSSL/requests do not, and
+# fail with "unable to get local issuer certificate". We do what browsers do:
+# fetch the missing intermediates, check that they are genuinely issued by a
+# root in certifi's store, and retry with them added to the CA bundle.
+#
+# The signature check matters: urllib3 enables X509_V_FLAG_PARTIAL_CHAIN, so
+# any certificate in the bundle is treated as a trust anchor.
+
+_INCOMPLETE_CHAIN_NOTE = "Incomplete certificate chain (works in browsers)"
+_aia_hosts: set[str] = set()         # hosts whose chain we completed via AIA
+_aia_failed_hosts: set[str] = set()  # hosts where AIA chasing didn't help
+_aia_pems: list[str] = []            # verified intermediates, PEM
+_aia_bundle: str | None = None       # certifi roots + _aia_pems, on disk
+_aia_used: set[str] = set()          # hosts that needed AIA in the current check
+_trusted_roots = None
+
+
+def _is_missing_issuer(exc: RequestException) -> bool:
+    msg = str(exc)
+    return ("unable to get local issuer certificate" in msg
+            or "unable to verify the first certificate" in msg)
+
+
+def _roots():
+    global _trusted_roots
+    if _trusted_roots is None:
+        from cryptography import x509
+        with open(requests.certs.where(), "rb") as f:
+            with warnings.catch_warnings():
+                # certifi has a legacy root with a non-positive serial number
+                warnings.simplefilter("ignore")
+                _trusted_roots = x509.load_pem_x509_certificates(f.read())
+    return _trusted_roots
+
+
+def _load_certs(data: bytes) -> list:
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import pkcs7
+    loaders = (
+        lambda d: [x509.load_der_x509_certificate(d)],
+        x509.load_pem_x509_certificates,
+        pkcs7.load_der_pkcs7_certificates,  # .p7c bundles
+        pkcs7.load_pem_pkcs7_certificates,
+    )
+    for load in loaders:
+        try:
+            return load(data)
+        except Exception:
+            continue
+    return []
+
+
+def _ca_issuer_urls(cert) -> list[str]:
+    from cryptography import x509
+    from cryptography.x509.oid import AuthorityInformationAccessOID
+    try:
+        aia = cert.extensions.get_extension_for_class(x509.AuthorityInformationAccess)
+    except x509.ExtensionNotFound:
+        return []
+    return [
+        d.access_location.value for d in aia.value
+        if d.access_method == AuthorityInformationAccessOID.CA_ISSUERS
+        and isinstance(d.access_location, x509.UniformResourceIdentifier)
+    ]
+
+
+def _is_valid_ca(cert, issuer) -> bool:
+    """True if `cert` is a currently valid CA certificate signed by `issuer`."""
+    from cryptography import x509
+    now = datetime.now(timezone.utc)
+    if not (cert.not_valid_before_utc <= now <= cert.not_valid_after_utc):
+        return False
+    try:
+        bc = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+    except x509.ExtensionNotFound:
+        return False
+    if not bc.ca:
+        return False
+    try:
+        cert.verify_directly_issued_by(issuer)
+    except Exception:
+        return False
+    return True
+
+
+def _aia_complete_chain(host: str, port: int, timeout) -> bool:
+    """Fetch and verify the intermediates `host` fails to send. Returns True if
+    the CA bundle now holds what's needed to verify it."""
+    global _aia_bundle
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import Encoding
+
+    # Grab the leaf without verifying it — we only want to read its AIA URLs.
+    ctx = _ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = _ssl.CERT_NONE
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as tls:
+                der = tls.getpeercert(binary_form=True)
+        cert = x509.load_der_x509_certificate(der)
+    except Exception:
+        return False
+
+    roots = _roots()
+    known = {c.subject: c for c in _load_certs("".join(_aia_pems).encode())}
+    chain = []  # fetched intermediates, leaf-most first
+    for _ in range(4):
+        root = next((r for r in roots if r.subject == cert.issuer), None)
+        if root is not None:
+            break
+        if cert.issuer in known:
+            cert = known[cert.issuer]
+            continue
+        issuer = None
+        for u in _ca_issuer_urls(cert):
+            try:
+                r = requests.get(u, timeout=timeout,
+                                 headers={"User-Agent": "link-checker/1.0"})
+                r.raise_for_status()
+            except RequestException:
+                continue
+            issuer = next((c for c in _load_certs(r.content)
+                           if c.subject == cert.issuer), None)
+            if issuer is not None:
+                break
+        if issuer is None or issuer.subject == issuer.issuer:
+            return False  # dead end, or a self-signed cert we won't trust
+        chain.append(issuer)
+        cert = issuer
+    else:
+        return False
+    if not chain:
+        return False
+
+    # Check top-down: the topmost must be signed by a trusted root (or by an
+    # intermediate already verified), and each one below by its parent.
+    parent = root if root is not None else known.get(chain[-1].issuer)
+    if parent is None:
+        return False
+    for c in reversed(chain):
+        if not _is_valid_ca(c, parent):
+            return False
+        parent = c
+
+    _aia_pems.extend(c.public_bytes(Encoding.PEM).decode() for c in chain)
+    if _aia_bundle is None:
+        fd, _aia_bundle = tempfile.mkstemp(prefix="scan-links-ca-", suffix=".pem")
+        os.close(fd)
+        atexit.register(lambda: os.path.exists(_aia_bundle) and os.unlink(_aia_bundle))
+    with open(requests.certs.where()) as src, open(_aia_bundle, "w") as dst:
+        dst.write(src.read())
+        dst.write("\n" + "".join(_aia_pems))
+    return True
+
+
+def _http(method: str, url: str, **kwargs):
+    """requests.request() that completes broken certificate chains via AIA,
+    like a browser. Records hosts that needed it in _aia_used."""
+    host = urlparse(url).hostname
+    verify = _aia_bundle if host in _aia_hosts else True
+    for _ in range(4):  # one per broken host along a redirect chain
+        try:
+            resp = requests.request(method, url, verify=verify, **kwargs)
+        except RequestsSSLError as e:
+            if not _is_missing_issuer(e):
+                raise
+            req = getattr(e, "request", None)
+            failed = urlparse(req.url if req is not None else url)
+            fhost = failed.hostname
+            if fhost in _aia_failed_hosts or (fhost in _aia_hosts and verify is not True):
+                raise
+            if fhost not in _aia_hosts:
+                if not _aia_complete_chain(fhost, failed.port or 443, kwargs.get("timeout")):
+                    _aia_failed_hosts.add(fhost)
+                    raise
+                _aia_hosts.add(fhost)
+            verify = _aia_bundle
+            continue
+        if verify is not True:
+            for r in (*resp.history, resp):
+                h = urlparse(r.url).hostname
+                if h in _aia_hosts:
+                    _aia_used.add(h)
+        return resp
+    raise RequestsSSLError(f"Too many incomplete certificate chains: {url}")
+
+
+def _note_incomplete_chain(fn):
+    """Append a note to a successful check that relied on AIA chasing."""
+    @functools.wraps(fn)
+    def wrapper(url, timeout):
+        _aia_used.clear()
+        code, error, note = fn(url, timeout)
+        if _aia_used and error is None and code is not None:
+            note = f"{note}; {_INCOMPLETE_CHAIN_NOTE}" if note else _INCOMPLETE_CHAIN_NOTE
+        return code, error, note
+    return wrapper
+
+
+@_note_incomplete_chain
 def test_url(url, timeout):
     """Returns (status_code_or_None, error_string_or_None, note_or_None)."""
     browser_headers = {"User-Agent": "Mozilla/5.0 (compatible; link-checker/1.0)"}
@@ -472,14 +683,14 @@ def test_url(url, timeout):
 
     def _fetch(u, headers=browser_headers):
         try:
-            resp = requests.head(u, timeout=timeout, allow_redirects=True, headers=headers)
+            resp = _http("HEAD", u, timeout=timeout, allow_redirects=True, headers=headers)
             if resp.status_code in (403, 404, 405, 503):
                 # Fast CF detection from HEAD headers (no body on HEAD).
                 if _is_cf_challenge(resp):
                     return None, None, "Cloudflare challenge"
                 # Fallback to GET for servers that reject/misbehave on HEAD.
-                resp = requests.get(
-                    u, timeout=timeout, allow_redirects=True, headers=headers, stream=True
+                resp = _http(
+                    "GET", u, timeout=timeout, allow_redirects=True, headers=headers, stream=True
                 )
                 # Read body once — used for CF detection and 403 reason extraction.
                 body = ""
@@ -562,19 +773,20 @@ def _check_embed_allowed(resp, url: str, body: str = "") -> str | None:
     return None
 
 
+@_note_incomplete_chain
 def test_embed_url(url, timeout):
     """Test if a URL exists and can be embedded. Returns (status_code_or_None, error_string_or_None, embed_note_or_None)."""
     headers = {"User-Agent": "Mozilla/5.0 (compatible; link-checker/1.0)"}
 
     try:
-        resp = requests.head(url, timeout=timeout, allow_redirects=True, headers=headers)
+        resp = _http("HEAD", url, timeout=timeout, allow_redirects=True, headers=headers)
         body = ""
 
         # For 2xx responses, read body to check for sandbox compatibility issues
         if resp.status_code and 200 <= resp.status_code < 300:
             try:
-                get_resp = requests.get(
-                    url, timeout=timeout, allow_redirects=True, headers=headers, stream=True
+                get_resp = _http(
+                    "GET", url, timeout=timeout, allow_redirects=True, headers=headers, stream=True
                 )
                 body = get_resp.raw.read(16384, decode_content=True).decode("utf-8", "replace")
                 get_resp.close()
@@ -582,8 +794,8 @@ def test_embed_url(url, timeout):
                 pass
         elif resp.status_code in (403, 404, 405, 503):
             # Fallback to GET for servers that reject/misbehave on HEAD
-            resp = requests.get(
-                url, timeout=timeout, allow_redirects=True, headers=headers, stream=True
+            resp = _http(
+                "GET", url, timeout=timeout, allow_redirects=True, headers=headers, stream=True
             )
             if resp.status_code in (403, 503):
                 try:
