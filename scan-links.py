@@ -672,13 +672,18 @@ def _note_incomplete_chain(fn):
     return wrapper
 
 
+# Errors seen when a server silently rejects a browser-like User-Agent.
+_UA_BLOCK_ERRORS = frozenset({"Connection reset by server"})
+
+
 @_note_incomplete_chain
 def test_url(url, timeout):
     """Returns (status_code_or_None, error_string_or_None, note_or_None)."""
     browser_headers = {"User-Agent": "Mozilla/5.0 (compatible; link-checker/1.0)"}
     # Some CDNs/origins block requests whose UA claims to be a browser (at least
     # from datacenter IPs) but accept plain bot UAs. Seen as 520 via Cloudflare
-    # and 502 via SiteGround's CDN.
+    # and 502 via SiteGround's CDN; some SiteGround sites instead drop the
+    # connection without responding.
     plain_headers = {"User-Agent": "link-checker/1.0"}
 
     def _fetch(u, headers=browser_headers):
@@ -710,7 +715,7 @@ def test_url(url, timeout):
 
     code, error, note = _fetch(url)
 
-    if code in (502, 520):
+    if code in (502, 520) or error in _UA_BLOCK_ERRORS:
         retry = _fetch(url, plain_headers)
         if retry[0] is not None and retry[0] != code:
             code, error, note = retry
@@ -776,42 +781,50 @@ def _check_embed_allowed(resp, url: str, body: str = "") -> str | None:
 @_note_incomplete_chain
 def test_embed_url(url, timeout):
     """Test if a URL exists and can be embedded. Returns (status_code_or_None, error_string_or_None, embed_note_or_None)."""
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; link-checker/1.0)"}
+    result = _check_embed(url, timeout, {"User-Agent": "Mozilla/5.0 (compatible; link-checker/1.0)"})
+    if result[0] in (502, 520) or result[1] in _UA_BLOCK_ERRORS:
+        # See test_url: some servers reject browser-like UAs.
+        retry = _check_embed(url, timeout, {"User-Agent": "link-checker/1.0"})
+        if retry[0] is not None and retry[0] != result[0]:
+            result = retry
+    return result
 
-    try:
-        resp = _http("HEAD", url, timeout=timeout, allow_redirects=True, headers=headers)
-        body = ""
 
-        # For 2xx responses, read body to check for sandbox compatibility issues
-        if resp.status_code and 200 <= resp.status_code < 300:
-            try:
-                get_resp = _http(
-                    "GET", url, timeout=timeout, allow_redirects=True, headers=headers, stream=True
-                )
-                body = get_resp.raw.read(16384, decode_content=True).decode("utf-8", "replace")
-                get_resp.close()
-            except Exception:
-                pass
-        elif resp.status_code in (403, 404, 405, 503):
-            # Fallback to GET for servers that reject/misbehave on HEAD
-            resp = _http(
-                "GET", url, timeout=timeout, allow_redirects=True, headers=headers, stream=True
-            )
-            if resp.status_code in (403, 503):
+def _check_embed(url, timeout, headers):
+        try:
+            resp = _http("HEAD", url, timeout=timeout, allow_redirects=True, headers=headers)
+            body = ""
+
+            # For 2xx responses, read body to check for sandbox compatibility issues
+            if resp.status_code and 200 <= resp.status_code < 300:
                 try:
-                    body = resp.raw.read(4096, decode_content=True).decode("utf-8", "replace")
+                    get_resp = _http(
+                        "GET", url, timeout=timeout, allow_redirects=True, headers=headers, stream=True
+                    )
+                    body = get_resp.raw.read(16384, decode_content=True).decode("utf-8", "replace")
+                    get_resp.close()
                 except Exception:
                     pass
-            resp.close()
+            elif resp.status_code in (403, 404, 405, 503):
+                # Fallback to GET for servers that reject/misbehave on HEAD
+                resp = _http(
+                    "GET", url, timeout=timeout, allow_redirects=True, headers=headers, stream=True
+                )
+                if resp.status_code in (403, 503):
+                    try:
+                        body = resp.raw.read(4096, decode_content=True).decode("utf-8", "replace")
+                    except Exception:
+                        pass
+                resp.close()
 
-        # Check if URL exists and can be embedded
-        if resp.status_code and 200 <= resp.status_code < 300:
-            embed_note = _check_embed_allowed(resp, url, body)
-            return resp.status_code, None, embed_note
-        else:
-            return resp.status_code, None, None
-    except RequestException as e:
-        return None, _classify_error(e), None
+            # Check if URL exists and can be embedded
+            if resp.status_code and 200 <= resp.status_code < 300:
+                embed_note = _check_embed_allowed(resp, url, body)
+                return resp.status_code, None, embed_note
+            else:
+                return resp.status_code, None, None
+        except RequestException as e:
+            return None, _classify_error(e), None
 
 
 # Codes well-known enough that showing just the number is sufficient.
